@@ -66,21 +66,29 @@ FAISS_LOCAL_DIR.mkdir(exist_ok=True)
 # SECTION 2: API KEY ROTATION ENGINE
 # =====================================================================
 
-def get_keys(secret_name: str) -> list[str]:
+def get_keys(secret_names: list[str]) -> list[str]:
     """
     Read API keys from st.secrets.  Supports:
       • Comma-separated string: "k1,k2,k3"
       • TOML array:             ["k1","k2","k3"]
     Returns a list of stripped, non-empty key strings.
     """
-    raw = st.secrets.get(secret_name, "")
+    raw = ""
+    for name in secret_names:
+        if name in st.secrets:
+            raw = st.secrets[name]
+            break
+            
+    if not raw:
+        st.error(f"⚠️ No API keys found for: {secret_names}. "
+                 f"Please add them in .streamlit/secrets.toml")
+        return []
+        
     if isinstance(raw, (list, tuple)):
         keys = [k.strip() for k in raw if k.strip()]
     else:
         keys = [k.strip() for k in str(raw).split(",") if k.strip()]
-    if not keys:
-        st.error(f"⚠️ No API keys found in secrets['{secret_name}']. "
-                 f"Please add them in .streamlit/secrets.toml")
+        
     return keys
 
 
@@ -121,8 +129,8 @@ class KeyRotator:
 
 
 # ── Initialise global rotators ──
-gemini_rotator = KeyRotator("gemini", get_keys("GEMINI_KEYS"))
-groq_rotator   = KeyRotator("groq",   get_keys("GROQ_KEYS"))
+gemini_rotator = KeyRotator("gemini", get_keys(["GEMINI_KEYS", "GEMINI_KEY"]))
+groq_rotator   = KeyRotator("groq",   get_keys(["GROQ_KEYS", "GROQ_KEY"]))
 
 
 # =====================================================================
@@ -244,11 +252,17 @@ def generate_response(prompt: str) -> str:
 
 def _get_drive_credentials():
     """Build Google service-account credentials from Streamlit secrets."""
-    raw = st.secrets.get("GDRIVE_SERVICE_ACCOUNT", "")
-    if not raw:
-        st.error("⚠️ GDRIVE_SERVICE_ACCOUNT not found in secrets.")
+    # First try the dict format
+    if "gcp_service_account" in st.secrets:
+        info = dict(st.secrets["gcp_service_account"])
+    # Fallback to string format
+    elif "GDRIVE_SERVICE_ACCOUNT" in st.secrets:
+        raw = st.secrets["GDRIVE_SERVICE_ACCOUNT"]
+        info = json.loads(raw) if isinstance(raw, str) else dict(raw)
+    else:
+        st.error("⚠️ GCP Service Account not found in secrets (need 'gcp_service_account' or 'GDRIVE_SERVICE_ACCOUNT').")
         st.stop()
-    info = json.loads(raw) if isinstance(raw, str) else dict(raw)
+        
     creds = sa.Credentials.from_service_account_info(
         info, scopes=["https://www.googleapis.com/auth/drive"]
     )
