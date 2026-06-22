@@ -323,11 +323,15 @@ def list_drive_books() -> list[dict]:
         return []
     try:
         service = get_drive_service()
-        query = f"'{folder_id}' in parents and mimeType='application/zip' and trashed=false"
+        query = f"'{folder_id}' in parents and trashed=false"
         results = service.files().list(
             q=query, fields="files(id, name)", pageSize=100
         ).execute()
-        return results.get("files", [])
+        
+        # Filter zip files in python to handle different mime types
+        all_files = results.get("files", [])
+        zip_files = [f for f in all_files if f.get("name", "").endswith(".zip")]
+        return zip_files
     except Exception as e:
         st.warning(f"Could not list Drive books: {e}")
         return []
