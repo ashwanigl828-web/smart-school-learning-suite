@@ -31,7 +31,7 @@ import markdown as md_lib
 from pathlib import Path
 
 # --- LangChain & FAISS ---
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
 
 # --- AI Providers ---
@@ -132,41 +132,16 @@ groq_rotator   = KeyRotator("groq",   get_keys(["GROQ_KEYS", "GROQ_KEY"]))
 
 
 # =====================================================================
-# SECTION 3: EMBEDDING ENGINE (Gemini)
+# SECTION 3: EMBEDDING ENGINE (HuggingFace — matches offline vectorisation)
 # =====================================================================
 
-def _make_embeddings(api_key: str) -> GoogleGenerativeAIEmbeddings:
-    """Create a GoogleGenerativeAIEmbeddings instance with the given key."""
-    os.environ["GOOGLE_API_KEY"] = api_key
-    return GoogleGenerativeAIEmbeddings(
-        model="models/embedding-001",
-        google_api_key=api_key,
-    )
-
-
-def get_embeddings() -> GoogleGenerativeAIEmbeddings:
+def get_embeddings() -> HuggingFaceEmbeddings:
     """
-    Return an embedding model, rotating keys on rate-limit errors.
-    Tries each Gemini key at most once before giving up.
+    Return the HuggingFace embedding model (all-MiniLM-L6-v2).
+    This MUST match the model used to create the FAISS vectors offline.
+    Runs locally — no API key needed.
     """
-    last_err = None
-    for attempt in range(gemini_rotator.total_keys()):
-        try:
-            emb = _make_embeddings(gemini_rotator.get_key())
-            # Quick smoke-test to surface auth / rate-limit errors early
-            emb.embed_query("test")
-            return emb
-        except Exception as e:
-            last_err = e
-            err_str = str(e).lower()
-            if "429" in err_str or "403" in err_str or "resource" in err_str:
-                gemini_rotator.rotate()
-                _backoff(attempt)
-            else:
-                raise
-    raise RuntimeError(
-        f"All Gemini keys exhausted for embeddings. Last error: {last_err}"
-    )
+    return HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
 
 # =====================================================================
@@ -344,8 +319,8 @@ def load_book_index(book_name: str, drive_file_id: str):
             except Exception:
                 pass
 
-        # Load FAISS
-        embeddings = _make_embeddings(gemini_rotator.get_key())
+        # Load FAISS (using same HuggingFace model as offline vectorisation)
+        embeddings = get_embeddings()
         vector_store = FAISS.load_local(
             str(extract_dir), embeddings,
             allow_dangerous_deserialization=True
