@@ -141,7 +141,7 @@ def _make_embeddings(api_key: str) -> GoogleGenerativeAIEmbeddings:
     """Create a GoogleGenerativeAIEmbeddings instance with the given key."""
     os.environ["GOOGLE_API_KEY"] = api_key
     return GoogleGenerativeAIEmbeddings(
-        model="models/text-embedding-004",
+        model="models/embedding-001",
         google_api_key=api_key,
     )
 
@@ -337,12 +337,14 @@ def list_drive_books() -> list[dict]:
 # SECTION 6: FAISS INDEX MANAGER
 # =====================================================================
 
-def process_and_upload_book(uploaded_file) -> bool:
+def process_and_upload_book(uploaded_file, class_name: str, book_label: str) -> bool:
     """
-    Full pipeline: PDF → text → chunks → FAISS → zip → Drive → cleanup.
+    Full pipeline: PDF → text → chunks → FAISS → zip (with metadata) → Drive → cleanup.
     Returns True on success.
     """
-    book_name = Path(uploaded_file.name).stem  # e.g. "Science_Ch1"
+    # Use class + book label as the stored name, e.g. "Class_6__Science"
+    safe_label = book_label.strip().replace(" ", "_")
+    book_name = f"Class_{class_name}__{safe_label}"
     progress = st.progress(0, text="Starting…")
 
     try:
@@ -379,9 +381,18 @@ def process_and_upload_book(uploaded_file) -> bool:
         index_dir.mkdir(exist_ok=True)
         vector_store.save_local(str(index_dir))
 
-        # Step 6: Zip it
+        # Step 6: Zip it (include metadata.json with class & book info)
         progress.progress(75, text="🗜️ Compressing index…")
         zip_path = FAISS_LOCAL_DIR / f"{book_name}.zip"
+        metadata = {
+            "class_name": class_name,
+            "book_name": book_label.strip(),
+            "original_filename": uploaded_file.name,
+        }
+        # Write metadata to index dir so it gets zipped
+        meta_path = index_dir / "metadata.json"
+        meta_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for file in index_dir.iterdir():
                 zf.write(file, file.name)
@@ -421,6 +432,7 @@ def load_book_index(book_name: str, drive_file_id: str):
     """
     Download FAISS zip from Drive → extract → load into memory.
     Cached with @st.cache_resource so subsequent loads are instant.
+    Returns (vector_store, metadata_dict).
     """
     zip_path = FAISS_LOCAL_DIR / f"{book_name}.zip"
     extract_dir = FAISS_LOCAL_DIR / book_name
@@ -434,6 +446,15 @@ def load_book_index(book_name: str, drive_file_id: str):
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(extract_dir)
 
+        # Read metadata if present
+        meta_path = extract_dir / "metadata.json"
+        metadata = {}
+        if meta_path.exists():
+            try:
+                metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+
         # Load FAISS
         embeddings = _make_embeddings(gemini_rotator.get_key())
         vector_store = FAISS.load_local(
@@ -445,12 +466,27 @@ def load_book_index(book_name: str, drive_file_id: str):
         zip_path.unlink(missing_ok=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
 
-        return vector_store
+        return vector_store, metadata
 
     except Exception as e:
         zip_path.unlink(missing_ok=True)
         shutil.rmtree(extract_dir, ignore_errors=True)
         raise RuntimeError(f"Failed to load book index: {e}")
+
+
+def _parse_book_display_name(zip_name: str) -> str:
+    """
+    Convert a zip filename like 'Class_6__Science.zip' into a
+    display label like 'Class 6 — Science'.
+    Falls back to the raw name if it doesn't match the pattern.
+    """
+    name = zip_name.replace(".zip", "")
+    if "__" in name and name.startswith("Class_"):
+        parts = name.split("__", 1)
+        class_part = parts[0].replace("_", " ")  # "Class 6"
+        book_part = parts[1].replace("_", " ")    # "Science"
+        return f"{class_part} — {book_part}"
+    return name
 
 
 # =====================================================================
@@ -703,6 +739,7 @@ def init_session_state():
     defaults = {
         "current_book": None,
         "current_book_id": None,
+        "current_book_meta": {},
         "vector_store": None,
         "generated_content": "",
         "active_mode": None,
@@ -716,6 +753,7 @@ def init_session_state():
 def clear_book_session():
     """Free RAM and reset state when switching books."""
     st.session_state["vector_store"] = None
+    st.session_state["current_book_meta"] = {}
     st.session_state["generated_content"] = ""
     st.session_state["active_mode"] = None
     st.session_state["pdf_bytes"] = None
@@ -940,22 +978,26 @@ def render_sidebar():
             st.markdown("##### 📖 Select a Book")
             books = list_drive_books()
             if books:
-                book_names = [b["name"].replace(".zip", "") for b in books]
-                chosen = st.selectbox(
-                    "Choose book", book_names,
+                # Build display labels: "Class 6 — Science" or raw name
+                display_names = [_parse_book_display_name(b["name"]) for b in books]
+                raw_names = [b["name"].replace(".zip", "") for b in books]
+
+                chosen_display = st.selectbox(
+                    "Choose book", display_names,
                     label_visibility="collapsed",
                     key="book_selector",
                 )
-                chosen_idx = book_names.index(chosen)
+                chosen_idx = display_names.index(chosen_display)
+                chosen_raw = raw_names[chosen_idx]
                 chosen_book = books[chosen_idx]
 
                 # Detect book change → clear session
-                if st.session_state.get("current_book") != chosen:
+                if st.session_state.get("current_book") != chosen_raw:
                     clear_book_session()
-                    st.session_state["current_book"] = chosen
+                    st.session_state["current_book"] = chosen_raw
                     st.session_state["current_book_id"] = chosen_book["id"]
 
-                selected_book = chosen
+                selected_book = chosen_raw
             else:
                 st.info("No books uploaded yet. Go to **Admin** tab to upload a PDF.")
 
@@ -989,6 +1031,22 @@ def render_admin_page():
     with col2:
         st.markdown('<div class="glass-card">', unsafe_allow_html=True)
 
+        # ── Class & Book Name ──
+        info_col1, info_col2 = st.columns(2)
+        with info_col1:
+            class_name = st.selectbox(
+                "🎓 Class",
+                options=[str(i) for i in range(1, 13)],
+                index=5,  # default to Class 6
+                help="Select the class (1–12) for this textbook.",
+            )
+        with info_col2:
+            book_label = st.text_input(
+                "📖 Book / Subject Name",
+                placeholder="e.g. Science, गणित, English, SST…",
+                help="Enter the book or subject name. This will appear in the dashboard dropdown.",
+            )
+
         uploaded = st.file_uploader(
             "📄 Upload PDF Textbook",
             type=["pdf"],
@@ -1000,16 +1058,20 @@ def render_admin_page():
             st.markdown(f"""
             <div style="background: rgba(99,102,241,0.1); border-radius: 10px; padding: 14px; margin: 10px 0;">
                 <strong>📁 {uploaded.name}</strong><br>
-                <span style="color: #94a3b8;">Size: {file_size_mb:.1f} MB &bull; Type: PDF</span>
+                <span style="color: #94a3b8;">Size: {file_size_mb:.1f} MB &bull; Type: PDF &bull; Class {class_name} &bull; {book_label or '—'}</span>
             </div>
             """, unsafe_allow_html=True)
 
-            if st.button("🚀 Process & Upload to Drive", use_container_width=True):
+            if not book_label.strip():
+                st.warning("⚠️ Please enter a **Book / Subject Name** before uploading.")
+
+            upload_disabled = not book_label.strip()
+            if st.button("🚀 Process & Upload to Drive", use_container_width=True, disabled=upload_disabled):
                 with st.spinner("Processing… This may take a few minutes for large books."):
-                    success = process_and_upload_book(uploaded)
+                    success = process_and_upload_book(uploaded, class_name, book_label)
                 if success:
                     st.balloons()
-                    st.success("✅ Book processed and uploaded successfully!")
+                    st.success(f"✅ **Class {class_name} — {book_label}** processed and uploaded successfully!")
                     st.info("📚 Go to the **Learning Dashboard** to start studying!")
 
         st.markdown('</div>', unsafe_allow_html=True)
@@ -1047,17 +1109,25 @@ def render_dashboard(selected_book: str | None):
         return
 
     try:
-        vector_store = load_book_index(selected_book, book_id)
+        vector_store, metadata = load_book_index(selected_book, book_id)
+        st.session_state["current_book_meta"] = metadata
     except Exception as e:
         st.error(f"❌ Failed to load book: {e}")
         return
+
+    # Build display label from metadata or fallback to raw name
+    meta = st.session_state.get("current_book_meta", {})
+    if meta.get("class_name") and meta.get("book_name"):
+        display_label = f"Class {meta['class_name']} — {meta['book_name']}"
+    else:
+        display_label = _parse_book_display_name(selected_book)
 
     st.markdown(f"""
     <div style="text-align:center; margin-bottom: 8px;">
         <span style="background: linear-gradient(135deg, #6366f1, #a78bfa);
               padding: 6px 18px; border-radius: 20px; font-size: 13px;
               color: white; font-weight: 600;">
-            📖 {selected_book}
+            📖 {display_label}
         </span>
     </div>
     """, unsafe_allow_html=True)
