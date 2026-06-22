@@ -5,7 +5,7 @@
 ╚══════════════════════════════════════════════════════════════════════╝
 
 Architecture:
-  • Admin uploads PDF → text extracted → FAISS index → zipped → Google Drive
+  • Admin manually uploads FAISS zip to Google Drive (Class_X__BookName.zip)
   • User selects book → FAISS downloaded from Drive → cached in RAM
   • Hybrid AI: Groq (primary, fast) + Gemini Flash (fallback)
   • API key rotation on 429/403 errors
@@ -31,8 +31,6 @@ import markdown as md_lib
 from pathlib import Path
 
 # --- LangChain & FAISS ---
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_community.vectorstores import FAISS
 
@@ -42,7 +40,7 @@ import google.generativeai as genai
 
 # --- Google Drive ---
 from googleapiclient.discovery import build as build_drive_service
-from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
+from googleapiclient.http import MediaIoBaseDownload
 from google.oauth2 import service_account as sa
 
 # --- PDF Generation ---
@@ -276,30 +274,6 @@ def get_drive_service():
                                cache_discovery=False)
 
 
-def upload_to_drive(local_path: str, filename: str) -> str:
-    """Upload a file to the configured Drive folder. Returns the Drive file ID."""
-    folder_id = st.secrets.get("GDRIVE_FOLDER_ID", "")
-    if not folder_id:
-        raise ValueError("GDRIVE_FOLDER_ID not set in secrets.")
-
-    service = get_drive_service()
-    file_metadata = {"name": filename, "parents": [folder_id]}
-    media = MediaFileUpload(local_path, resumable=True)
-
-    last_err = None
-    for attempt in range(3):
-        try:
-            uploaded = service.files().create(
-                body=file_metadata, media_body=media, fields="id"
-            ).execute()
-            return uploaded["id"]
-        except Exception as e:
-            last_err = e
-            _backoff(attempt)
-
-    raise RuntimeError(f"Drive upload failed after retries: {last_err}")
-
-
 def download_from_drive(file_id: str, local_path: str):
     """Download a file from Google Drive to a local path."""
     service = get_drive_service()
@@ -329,6 +303,7 @@ def list_drive_books() -> list[dict]:
         ).execute()
         
         # Filter zip files in python to handle different mime types
+        # (Windows uploads may use application/x-zip-compressed)
         all_files = results.get("files", [])
         zip_files = [f for f in all_files if f.get("name", "").endswith(".zip")]
         return zip_files
@@ -338,98 +313,8 @@ def list_drive_books() -> list[dict]:
 
 
 # =====================================================================
-# SECTION 6: FAISS INDEX MANAGER
+# SECTION 6: FAISS INDEX LOADER
 # =====================================================================
-
-def process_and_upload_book(uploaded_file, class_name: str, book_label: str) -> bool:
-    """
-    Full pipeline: PDF → text → chunks → FAISS → zip (with metadata) → Drive → cleanup.
-    Returns True on success.
-    """
-    # Use class + book label as the stored name, e.g. "Class_6__Science"
-    safe_label = book_label.strip().replace(" ", "_")
-    book_name = f"Class_{class_name}__{safe_label}"
-    progress = st.progress(0, text="Starting…")
-
-    try:
-        # Step 1: Save uploaded PDF to temp file
-        progress.progress(5, text="💾 Saving uploaded PDF…")
-        tmp_pdf = FAISS_LOCAL_DIR / f"{book_name}.pdf"
-        tmp_pdf.write_bytes(uploaded_file.getvalue())
-
-        # Step 2: Extract text
-        progress.progress(15, text="📖 Extracting text from PDF…")
-        loader = PyPDFLoader(str(tmp_pdf))
-        pages = loader.load()
-        if not pages:
-            st.error("❌ No text found in the PDF. Is it scanned/image-based?")
-            return False
-
-        # Step 3: Split into chunks
-        progress.progress(30, text="✂️ Splitting text into chunks…")
-        splitter = RecursiveCharacterTextSplitter(
-            chunk_size=1000, chunk_overlap=200,
-            separators=["\n\n", "\n", "।", ".", " "]
-        )
-        chunks = splitter.split_documents(pages)
-        st.info(f"📄 Extracted **{len(pages)}** pages → **{len(chunks)}** chunks")
-
-        # Step 4: Create FAISS index
-        progress.progress(50, text="🧠 Creating vector embeddings (this may take a minute)…")
-        embeddings = get_embeddings()
-        vector_store = FAISS.from_documents(chunks, embeddings)
-
-        # Step 5: Save locally
-        progress.progress(65, text="💿 Saving FAISS index…")
-        index_dir = FAISS_LOCAL_DIR / book_name
-        index_dir.mkdir(exist_ok=True)
-        vector_store.save_local(str(index_dir))
-
-        # Step 6: Zip it (include metadata.json with class & book info)
-        progress.progress(75, text="🗜️ Compressing index…")
-        zip_path = FAISS_LOCAL_DIR / f"{book_name}.zip"
-        metadata = {
-            "class_name": class_name,
-            "book_name": book_label.strip(),
-            "original_filename": uploaded_file.name,
-        }
-        # Write metadata to index dir so it gets zipped
-        meta_path = index_dir / "metadata.json"
-        meta_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
-
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for file in index_dir.iterdir():
-                zf.write(file, file.name)
-
-        # Step 7: Upload to Drive
-        progress.progress(85, text="☁️ Uploading to Google Drive…")
-        drive_id = upload_to_drive(str(zip_path), f"{book_name}.zip")
-        st.success(f"✅ Uploaded to Google Drive (ID: `{drive_id}`)")
-
-        # Step 8: Cleanup local files to save RAM/disk
-        progress.progress(95, text="🧹 Cleaning up local files…")
-        tmp_pdf.unlink(missing_ok=True)
-        shutil.rmtree(index_dir, ignore_errors=True)
-        zip_path.unlink(missing_ok=True)
-        del vector_store, chunks, pages
-        gc.collect()
-
-        # Step 9: Clear cached book list so new book appears
-        list_drive_books.clear()
-
-        progress.progress(100, text="🎉 Done!")
-        return True
-
-    except Exception as e:
-        st.error(f"❌ Processing failed: {e}")
-        # Cleanup on failure
-        for p in FAISS_LOCAL_DIR.glob(f"{book_name}*"):
-            if p.is_dir():
-                shutil.rmtree(p, ignore_errors=True)
-            else:
-                p.unlink(missing_ok=True)
-        return False
-
 
 @st.cache_resource(show_spinner="📥 Loading book index from Drive…")
 def load_book_index(book_name: str, drive_file_id: str):
@@ -949,7 +834,7 @@ def inject_custom_css():
 
 
 def render_sidebar():
-    """Render the sidebar: navigation, book selector, and footer."""
+    """Render the sidebar: book selector and footer."""
     with st.sidebar:
         st.markdown("""
         <div style="text-align:center; padding: 10px 0 20px 0;">
@@ -967,43 +852,40 @@ def render_sidebar():
 
         st.markdown("---")
 
-        # Navigation
-        page = st.radio(
-            "📌 Navigation",
-            ["📚 Learning Dashboard", "⚙️ Admin: Upload Book"],
-            label_visibility="collapsed",
-        )
-
-        st.markdown("---")
-
-        # Book Selector (only on Dashboard page)
+        # Book Selector
         selected_book = None
-        if page == "📚 Learning Dashboard":
-            st.markdown("##### 📖 Select a Book")
-            books = list_drive_books()
-            if books:
-                # Build display labels: "Class 6 — Science" or raw name
-                display_names = [_parse_book_display_name(b["name"]) for b in books]
-                raw_names = [b["name"].replace(".zip", "") for b in books]
+        st.markdown("##### 📖 Select a Book")
+        books = list_drive_books()
+        if books:
+            # Build display labels: "Class 6 — Science" or raw name
+            display_names = [_parse_book_display_name(b["name"]) for b in books]
+            raw_names = [b["name"].replace(".zip", "") for b in books]
 
-                chosen_display = st.selectbox(
-                    "Choose book", display_names,
-                    label_visibility="collapsed",
-                    key="book_selector",
-                )
-                chosen_idx = display_names.index(chosen_display)
-                chosen_raw = raw_names[chosen_idx]
-                chosen_book = books[chosen_idx]
+            chosen_display = st.selectbox(
+                "Choose book", display_names,
+                label_visibility="collapsed",
+                key="book_selector",
+            )
+            chosen_idx = display_names.index(chosen_display)
+            chosen_raw = raw_names[chosen_idx]
+            chosen_book = books[chosen_idx]
 
-                # Detect book change → clear session
-                if st.session_state.get("current_book") != chosen_raw:
-                    clear_book_session()
-                    st.session_state["current_book"] = chosen_raw
-                    st.session_state["current_book_id"] = chosen_book["id"]
+            # Detect book change → clear session
+            if st.session_state.get("current_book") != chosen_raw:
+                clear_book_session()
+                st.session_state["current_book"] = chosen_raw
+                st.session_state["current_book_id"] = chosen_book["id"]
 
-                selected_book = chosen_raw
-            else:
-                st.info("No books uploaded yet. Go to **Admin** tab to upload a PDF.")
+            selected_book = chosen_raw
+        else:
+            st.info("📭 No books found in Google Drive folder.\n\n"
+                    "Upload a FAISS `.zip` file to the configured Drive folder to get started.")
+
+        # Refresh button to clear cache and re-check Drive
+        st.markdown("---")
+        if st.button("🔄 Refresh Book List", use_container_width=True):
+            list_drive_books.clear()
+            st.rerun()
 
         # Footer
         st.markdown("---")
@@ -1015,74 +897,11 @@ def render_sidebar():
             unsafe_allow_html=True,
         )
 
-    return page, selected_book
+    return selected_book
 
 
 # =====================================================================
-# SECTION 11: UI — ADMIN PAGE
-# =====================================================================
-
-def render_admin_page():
-    """Render the Admin: Upload Book page."""
-    st.markdown("""
-    <div class="hero-header">
-        <h1>⚙️ Admin Panel</h1>
-        <p>Upload a PDF textbook to vectorise and store on Google Drive</p>
-    </div>
-    """, unsafe_allow_html=True)
-
-    col1, col2, col3 = st.columns([1, 2, 1])
-    with col2:
-        st.markdown('<div class="glass-card">', unsafe_allow_html=True)
-
-        # ── Class & Book Name ──
-        info_col1, info_col2 = st.columns(2)
-        with info_col1:
-            class_name = st.selectbox(
-                "🎓 Class",
-                options=[str(i) for i in range(1, 13)],
-                index=5,  # default to Class 6
-                help="Select the class (1–12) for this textbook.",
-            )
-        with info_col2:
-            book_label = st.text_input(
-                "📖 Book / Subject Name",
-                placeholder="e.g. Science, गणित, English, SST…",
-                help="Enter the book or subject name. This will appear in the dashboard dropdown.",
-            )
-
-        uploaded = st.file_uploader(
-            "📄 Upload PDF Textbook",
-            type=["pdf"],
-            help="Select a PDF file. Text will be extracted, vectorised, and stored on Google Drive.",
-        )
-
-        if uploaded:
-            file_size_mb = len(uploaded.getvalue()) / (1024 * 1024)
-            st.markdown(f"""
-            <div style="background: rgba(99,102,241,0.1); border-radius: 10px; padding: 14px; margin: 10px 0;">
-                <strong>📁 {uploaded.name}</strong><br>
-                <span style="color: #94a3b8;">Size: {file_size_mb:.1f} MB &bull; Type: PDF &bull; Class {class_name} &bull; {book_label or '—'}</span>
-            </div>
-            """, unsafe_allow_html=True)
-
-            if not book_label.strip():
-                st.warning("⚠️ Please enter a **Book / Subject Name** before uploading.")
-
-            upload_disabled = not book_label.strip()
-            if st.button("🚀 Process & Upload to Drive", use_container_width=True, disabled=upload_disabled):
-                with st.spinner("Processing… This may take a few minutes for large books."):
-                    success = process_and_upload_book(uploaded, class_name, book_label)
-                if success:
-                    st.balloons()
-                    st.success(f"✅ **Class {class_name} — {book_label}** processed and uploaded successfully!")
-                    st.info("📚 Go to the **Learning Dashboard** to start studying!")
-
-        st.markdown('</div>', unsafe_allow_html=True)
-
-
-# =====================================================================
-# SECTION 12: UI — LEARNING DASHBOARD
+# SECTION 11: UI — LEARNING DASHBOARD
 # =====================================================================
 
 def render_dashboard(selected_book: str | None):
@@ -1101,7 +920,7 @@ def render_dashboard(selected_book: str | None):
         <div style="text-align:center; padding: 60px 0; color: #64748b;">
             <div style="font-size: 64px; margin-bottom: 16px;">📖</div>
             <h3 style="color: #94a3b8;">No Book Selected</h3>
-            <p>Use the sidebar to select a book, or upload one from the Admin panel.</p>
+            <p>Use the sidebar to select a book. Upload FAISS zip files to your Google Drive folder.</p>
         </div>
         """, unsafe_allow_html=True)
         return
@@ -1265,12 +1084,8 @@ def main():
     inject_custom_css()
     init_session_state()
 
-    page, selected_book = render_sidebar()
-
-    if page == "⚙️ Admin: Upload Book":
-        render_admin_page()
-    else:
-        render_dashboard(selected_book)
+    selected_book = render_sidebar()
+    render_dashboard(selected_book)
 
 
 if __name__ == "__main__":
